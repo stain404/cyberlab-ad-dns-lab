@@ -1,6 +1,6 @@
 # Active Directory and DNS Home Lab
 
-A hands-on Windows Server lab, built from an empty server. It covers Active Directory, folder permissions, DNS, IIS, Group Policy and domain controller replication. It includes the faults I hit along the way and how I fixed them.
+A hands-on Windows Server lab, built from an empty server. It covers Active Directory, folder permissions, DNS, IIS, Group Policy, domain controller replication and file syncing with DFS. It includes the faults I hit along the way and how I fixed them.
 
 > This is an isolated practice lab on private IP addresses. Windows Server 2012 is out of support and shouldn't be used in production.
 
@@ -15,6 +15,9 @@ A hands-on Windows Server lab, built from an empty server. It covers Active Dire
 - [6. A second website using a CNAME](#6-a-second-website-using-a-cname)
 - [7. Role-based permissions](#7-role-based-permissions)
 - [8. A second domain controller](#8-a-second-domain-controller)
+- [9. More websites with their own A records](#9-more-websites-with-their-own-a-records)
+- [10. Syncing website files with DFS Replication](#10-syncing-website-files-with-dfs-replication)
+- [11. Two A records for one website](#11-two-a-records-for-one-website)
 - [Troubleshooting summary](#troubleshooting-summary)
 - [What I learned](#what-i-learned)
 - [Next steps](#next-steps)
@@ -26,7 +29,7 @@ The lab runs in VMware, and all machines share one virtual network (`192.168.235
 | Machine | Role | IP address |
 |---|---|---|
 | `WIN-1Q1GJN53IL8` (DC1) | Domain controller, DNS, IIS | `192.168.235.131` |
-| `DC2` | Second domain controller | `192.168.235.132` |
+| `DC2` | Second domain controller, DNS, IIS | `192.168.235.132` |
 | `DESKTOP-CLHJ1HA` | Domain-joined Windows 10 PC | `192.168.235.111` |
 
 - **Domain:** `cyberlab.test`. The `.test` ending is reserved for testing, so it can't clash with a real internet domain.
@@ -263,6 +266,89 @@ svr hostname   = win-1q1gjn53il8.cyberlab.test
 
 **Lesson:** a second domain controller only helps if the PCs know how to find it.
 
+## 9. More websites with their own A records
+
+I added HR and Finance websites to IIS on DC1. Each one has its own folder in `C:\inetpub`, its own host name and its own **A record** in DNS.
+
+An A record points a name to an IP address. A CNAME, like the one I used for `intranet`, points a name to another name.
+
+### Problem: 403 Forbidden on both sites
+
+![403 error on hr.cyberlab.test](images/13-iis-403.png)
+
+The message says "Access is denied", but a 403 from IIS can also mean that it found the site's folder and no page it could show. The error did prove that DNS and IIS were both working, because the server answered.
+
+**Fix:** I checked the page file names and the site paths in IIS, and both sites then opened.
+
+### Problem: DC2 didn't know the new name
+
+With DC1 turned off, I asked DC2 for the `hr` record:
+
+![DC2 reports a non-existent domain](images/14-record-missing-on-dc2.png)
+
+**Likely cause:** the new record hadn't replicated to DC2 before DC1 went off.
+
+Once it had replicated, DC2 returned the right address:
+
+![DC2 returns the hr record](images/15-record-synced-to-dc2.png)
+
+**Lesson:** before shutting down a domain controller, check that its latest changes have replicated.
+
+I tested this again with a record called `synctest`, which I created on DC1. With DC1 off, DC2 could still answer for it:
+
+```text
+nslookup synctest.cyberlab.test 192.168.235.132
+Server:  dc2.cyberlab.test
+Name:    synctest.cyberlab.test
+Address:  192.168.235.131
+```
+
+## 10. Syncing website files with DFS Replication
+
+I installed IIS on DC2 so that it could host the same websites, but the sites from DC1 weren't there:
+
+![IIS on DC2 with only the default site](images/16-dc2-iis-without-sites.png)
+
+Active Directory replication doesn't copy websites or ordinary folders. Each part needs its own method:
+
+| What | How it's kept in sync |
+|---|---|
+| Users, groups and DNS zones stored in AD | AD replication |
+| Group Policy | AD and SYSVOL replication |
+| Website files | DFS Replication |
+| IIS sites and settings | Added on each server |
+
+I used **DFS Replication** for the website folders:
+
+1. Installed the DFS Replication role.
+2. Created one replication group containing both servers. The settings are shared through Active Directory, so it only has to be created once.
+3. Chose **DC1 as the primary member**, because it already had the files. The primary member's files win during the first sync.
+4. Added the website folders.
+
+The folders then appeared on DC2, and I added the matching sites in IIS there.
+
+DFS Replication isn't a backup, because deletions are copied too.
+
+## 11. Two A records for one website
+
+The files and DNS records were now on DC2, but the websites still didn't open with DC1 off.
+
+**Cause:** the A records pointed only to DC1. Replication copies a record exactly as it is, so DC2 was giving out the address of a server that was off.
+
+**Fix:** I added a second A record for each site, pointing to DC2.
+
+![Two A records each for fin and hr](images/17-two-a-records.png)
+
+This is called **DNS round robin**. DNS gives the PC both addresses, and the browser can usually try the second one if the first doesn't answer.
+
+Its weakness is that DNS doesn't check whether a server is running, so it keeps giving out the address of a dead one. A load balancer or a cluster with a shared IP address solves that.
+
+For a website to stay available when one server fails, it needs:
+
+1. the site and its files on **both servers**
+2. an **A record for each server**, or one shared IP address
+3. **both DNS servers** in the PC's network settings
+
 ## Troubleshooting summary
 
 | Symptom | Cause | Fix |
@@ -273,6 +359,9 @@ svr hostname   = win-1q1gjn53il8.cyberlab.test
 | `nslookup` shows a name but no address | The CNAME had no target | Set the target to `files.cyberlab.test` |
 | New group rights don't work | The user was already signed in | Refresh policy, restart and sign in again |
 | "Your domain isn't available" with DC1 off | The PC was using DC1 for DNS | Give the PC DC2's DNS address (to be tested) |
+| 403 Forbidden on a new site | IIS answered, but had no page it could show | Check the page file name and the site's path |
+| A new record is missing on the other DC | It probably hadn't replicated yet | Keep both servers on and check replication |
+| Name resolves, but the site is down with DC1 off | The A record pointed only to DC1 | Add an A record for DC2 |
 
 When a site or service won't open, I now check in this order:
 
@@ -290,13 +379,17 @@ When a site or service won't open, I now check in this order:
 - Giving rights to groups makes access easier to manage and audit.
 - Where a GPO is linked matters as much as what it does.
 - Replication is continuous. It isn't a one-time copy.
+- A second domain controller protects sign-ins and DNS, not websites or shared folders.
+- DNS doesn't know whether a server is running. It only gives out the address in the record.
 
 ## Next steps
 
 - [ ] Point the PC at DC2 for DNS and repeat the sign-in test with DC1 off
+- [ ] Turn off each server in turn and confirm that both websites stay available
 - [ ] Confirm that changes replicate in both directions
 - [ ] Use DHCP to give PCs both DNS servers
 - [ ] Remove the delegated Group Policy link right
 - [ ] Test the department folders over the network as staff and as a manager
 - [ ] Configure DNS scavenging and restrict zone transfers
+- [ ] Build a failover cluster
 - [ ] Migrate the domain to Windows Server 2022

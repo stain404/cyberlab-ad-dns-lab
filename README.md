@@ -1,6 +1,6 @@
 # Active Directory and DNS Home Lab
 
-A hands-on Windows Server lab, built from an empty server. It covers Active Directory, folder permissions, DNS, IIS, Group Policy, domain controller replication and file syncing with DFS. It includes the faults I hit along the way and how I fixed them.
+A hands-on Windows Server lab, built from an empty server. It covers Active Directory, folder permissions, DNS, IIS, Group Policy, domain controller replication, file syncing with DFS and a failover cluster. It includes the faults I hit along the way and how I fixed them.
 
 > This is an isolated practice lab on private IP addresses. Windows Server 2012 is out of support and shouldn't be used in production.
 
@@ -18,6 +18,7 @@ A hands-on Windows Server lab, built from an empty server. It covers Active Dire
 - [9. More websites with their own A records](#9-more-websites-with-their-own-a-records)
 - [10. Syncing website files with DFS Replication](#10-syncing-website-files-with-dfs-replication)
 - [11. Two A records for one website](#11-two-a-records-for-one-website)
+- [12. Failover cluster for a file server](#12-failover-cluster-for-a-file-server)
 - [Troubleshooting summary](#troubleshooting-summary)
 - [What I learned](#what-i-learned)
 - [Next steps](#next-steps)
@@ -31,6 +32,8 @@ The lab runs in VMware, and all machines share one virtual network (`192.168.235
 | `WIN-1Q1GJN53IL8` (DC1) | Domain controller, DNS, IIS | `192.168.235.131` |
 | `DC2` | Second domain controller, DNS, IIS | `192.168.235.132` |
 | `DESKTOP-CLHJ1HA` | Domain-joined Windows 10 PC | `192.168.235.111` |
+| `NODE1` | Failover cluster node | `192.168.235.21` |
+| `NODE2` | Failover cluster node | `192.168.235.22` |
 
 - **Domain:** `cyberlab.test`. The `.test` ending is reserved for testing, so it can't clash with a real internet domain.
 - **Test user:** `ak`, the IT Manager account.
@@ -349,6 +352,97 @@ For a website to stay available when one server fails, it needs:
 2. an **A record for each server**, or one shared IP address
 3. **both DNS servers** in the PC's network settings
 
+## 12. Failover cluster for a file server
+
+Round robin keeps giving out the address of a dead server. A **failover cluster** solves that with one name and one IP address that move to a working server.
+
+| Machine or name | Role | IP address |
+|---|---|---|
+| `NODE1` | Cluster node | `192.168.235.21` |
+| `NODE2` | Cluster node | `192.168.235.22` |
+| `CLUSTER1` | The cluster itself | `192.168.235.23` |
+| `CLUSTERFS` | Clustered file server | `192.168.235.24` |
+| DC1 | Provides the shared disks over iSCSI | `192.168.235.131` |
+
+### Building the nodes
+
+To save disk space, I installed Windows once on a base VM and made both nodes from it as **linked clones**. A linked clone stores only its own changes.
+
+Before cloning, I ran **Sysprep** with **Generalize** on the base. It removes the machine's unique identity, so each clone creates its own. Without it, both nodes would start with the same one.
+
+I then gave each node a name and a static IP address, with DC1 for DNS, and joined both to the domain as member servers.
+
+### Shared disks
+
+Both nodes need to reach the same storage, so I installed **iSCSI Target Server** on DC1 and created two disks:
+
+| Disk | Size | Purpose |
+|---|---|---|
+| `Witness` | 1 GB | Adds a third vote, so that one surviving node still has a majority |
+| `Data` | 10 GB | Holds the shared files |
+
+Both nodes connected with the built-in **iSCSI Initiator**. I formatted the disks on NODE1 only and left them offline on NODE2, because two servers writing to the same NTFS disk without a cluster can corrupt it.
+
+![Witness and Data disks online on NODE1](images/18-shared-disks-node1.png)
+
+The same disks had different numbers on each node. That's normal, because each server numbers its own disks.
+
+### Problem: cluster validation failed
+
+I installed **Failover Clustering** on both nodes and ran the validation wizard before creating anything. **Validate Network Communication** failed:
+
+![Validation report showing UDP 3343 failing from NODE1 to NODE2](images/19-validation-udp-failed.png)
+
+UDP port 3343 carries the cluster's heartbeat. It worked from NODE2 to NODE1, but not from NODE1 to NODE2. I checked one thing at a time:
+
+| Check | Result |
+|---|---|
+| Ping in both directions | Worked, so the network path was fine |
+| Network profile | `DomainAuthenticated` on both nodes |
+| Failover Clusters firewall rules | Enabled, and the same on both nodes |
+| Inbound block rules | None found |
+
+**Fix:** I restarted NODE2 without changing any settings, and the test then passed in both directions.
+
+![Validation report showing success in both directions](images/20-validation-udp-passed.png)
+
+**Likely cause:** something on NODE2 hadn't fully loaded after the feature was installed. I didn't prove this. The remaining warning is about each node having only one network connection, which is expected in this lab.
+
+### Creating the cluster
+
+I created `CLUSTER1` with both nodes and both disks. Each node has one vote, and the 1 GB disk was set as the witness.
+
+![Both nodes up with one vote each](images/21-cluster-nodes-up.png)
+
+![Both cluster disks online, with the witness in quorum](images/22-cluster-disks.png)
+
+### Adding the file server
+
+I added the **File Server** role to the cluster as `CLUSTERFS`, using the 10 GB disk, and created a share called `Shared`. Users open `\\CLUSTERFS\Shared` and don't need to know which node is running it.
+
+At first, the share wizard closed by itself, and Server Manager warned about incomplete communication with the cluster. The wizard opened normally when I tried again later. I didn't confirm the cause.
+
+### Testing failover
+
+I ran this on DC1 to check a file on the share every second:
+
+```powershell
+while ($true) { "$(Get-Date -Format T)  $(Test-Path \\CLUSTERFS\Shared\test.txt)"; Start-Sleep 1 }
+```
+
+It returned `False` before I had moved anything. Listing the folder showed why:
+
+![The file is really named test.txt.txt](images/23-hidden-file-extension.png)
+
+**Cause:** Windows hides file extensions by default, so the file I had named `test.txt` was really `test.txt.txt`. The share was working all along.
+
+**Fix:** I renamed the file. I then ran two tests:
+
+1. **Planned move:** I moved `CLUSTERFS` to the other node in Failover Cluster Manager.
+2. **Sudden failure:** I powered off the node that owned `CLUSTERFS`, without shutting Windows down. The other node took over.
+
+**Limits of this setup:** DC1 holds both shared disks, so the cluster stops if DC1 fails. A cluster also isn't a backup, because a deleted file is gone on both nodes.
+
 ## Troubleshooting summary
 
 | Symptom | Cause | Fix |
@@ -362,6 +456,8 @@ For a website to stay available when one server fails, it needs:
 | 403 Forbidden on a new site | IIS answered, but had no page it could show | Check the page file name and the site's path |
 | A new record is missing on the other DC | It probably hadn't replicated yet | Keep both servers on and check replication |
 | Name resolves, but the site is down with DC1 off | The A record pointed only to DC1 | Add an A record for DC2 |
+| Cluster validation fails on UDP 3343 in one direction | Not proven, probably NODE2 not fully loaded after the feature install | Restart NODE2 and test again |
+| `Test-Path` says `False`, but the share opens | The file was really `test.txt.txt` | Rename it and show file extensions |
 
 When a site or service won't open, I now check in this order:
 
@@ -381,6 +477,9 @@ When a site or service won't open, I now check in this order:
 - Replication is continuous. It isn't a one-time copy.
 - A second domain controller protects sign-ins and DNS, not websites or shared folders.
 - DNS doesn't know whether a server is running. It only gives out the address in the record.
+- A failover cluster moves the name, IP address and disk together to a working server.
+- A witness gives a two-node cluster a third vote, so one node can fail without stopping it.
+- Ping working doesn't prove that a particular port works.
 
 ## Next steps
 
@@ -391,5 +490,7 @@ When a site or service won't open, I now check in this order:
 - [ ] Remove the delegated Group Policy link right
 - [ ] Test the department folders over the network as staff and as a manager
 - [ ] Configure DNS scavenging and restrict zone transfers
-- [ ] Build a failover cluster
+- [ ] Measure how long the share is unavailable in a planned move and in a crash
+- [ ] Give each node a second network connection
+- [ ] Set up backup and test a restore
 - [ ] Migrate the domain to Windows Server 2022

@@ -25,15 +25,15 @@ A hands-on Windows Server lab, built from an empty server. It covers Active Dire
 
 ## Lab setup
 
-The lab runs in VMware, and all machines share one virtual network (`192.168.235.0/24`).
+The lab runs in VMware, and all machines share one virtual network (`192.168.235.0/24`). The cluster nodes also have a private network of their own (`10.10.10.0/24`).
 
 | Machine | Role | IP address |
 |---|---|---|
 | `WIN-1Q1GJN53IL8` (DC1) | Domain controller, DNS, IIS | `192.168.235.131` |
 | `DC2` | Second domain controller, DNS, IIS | `192.168.235.132` |
 | `DESKTOP-CLHJ1HA` | Domain-joined Windows 10 PC | `192.168.235.111` |
-| `NODE1` | Failover cluster node | `192.168.235.21` |
-| `NODE2` | Failover cluster node | `192.168.235.22` |
+| `NODE1` | Failover cluster node | `192.168.235.21`, `10.10.10.1` |
+| `NODE2` | Failover cluster node | `192.168.235.22`, `10.10.10.2` |
 
 - **Domain:** `cyberlab.test`. The `.test` ending is reserved for testing, so it can't clash with a real internet domain.
 - **Test user:** `ak`, the IT Manager account.
@@ -406,7 +406,7 @@ UDP port 3343 carries the cluster's heartbeat. It worked from NODE2 to NODE1, bu
 
 ![Validation report showing success in both directions](images/20-validation-udp-passed.png)
 
-**Likely cause:** something on NODE2 hadn't fully loaded after the feature was installed. I didn't prove this. The remaining warning is about each node having only one network connection, which is expected in this lab.
+**Likely cause:** something on NODE2 hadn't fully loaded after the feature was installed. I didn't prove this. The remaining warning was about each node having only one network connection, so I [added a second one](#adding-a-second-network-for-the-cluster) later.
 
 ### Creating the cluster
 
@@ -441,7 +441,25 @@ It returned `False` before I had moved anything. Listing the folder showed why:
 1. **Planned move:** I moved `CLUSTERFS` to the other node in Failover Cluster Manager.
 2. **Sudden failure:** I powered off the node that owned `CLUSTERFS`, without shutting Windows down. The other node took over.
 
-**Limits of this setup:** DC1 holds both shared disks, so the cluster stops if DC1 fails. A cluster also isn't a backup, because a deleted file is gone on both nodes.
+### Adding a second network for the cluster
+
+Each node had only one network connection, so the heartbeat shared it with users and the iSCSI disks. I added a second network adapter to both nodes, on a separate IP range:
+
+| Network | NODE1 | NODE2 | Used for |
+|---|---|---|---|
+| `Client` | `192.168.235.21` | `192.168.235.22` | Users, domain, iSCSI and cluster traffic |
+| `Heartbeat` | `10.10.10.1` | `10.10.10.2` | Cluster traffic only |
+
+1. I worked on one node at a time. I paused it and drained its roles, so the other node could run the file server.
+2. In VMware, I connected the new adapters to the same **LAN segment**, which works like a private switch for these two VMs.
+3. I left the gateway and DNS empty, because this network only connects the two nodes. I also turned off DNS registration for it.
+4. In Failover Cluster Manager, I allowed cluster traffic on both networks, but client connections only on `Client`.
+
+The nodes could ping each other over the new network in both directions. Cluster traffic is allowed on both networks, so the heartbeat should have another path if one fails. I haven't tested that by disconnecting one yet.
+
+### Limits of this setup
+
+DC1 holds both shared disks, so the cluster stops if DC1 fails. A cluster also isn't a backup, because a deleted file is gone on both nodes.
 
 ## Troubleshooting summary
 
@@ -491,6 +509,6 @@ When a site or service won't open, I now check in this order:
 - [ ] Test the department folders over the network as staff and as a manager
 - [ ] Configure DNS scavenging and restrict zone transfers
 - [ ] Measure how long the share is unavailable in a planned move and in a crash
-- [ ] Give each node a second network connection
+- [ ] Disconnect each cluster network in turn and check what moves
 - [ ] Set up backup and test a restore
 - [ ] Migrate the domain to Windows Server 2022
